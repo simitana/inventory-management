@@ -1,64 +1,126 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400"></a></p>
+# Inventory Management System
 
-<p align="center">
-<a href="https://travis-ci.org/laravel/framework"><img src="https://travis-ci.org/laravel/framework.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+Inventory management built on hexagonal architecture, event sourcing and CQRS on top of Laravel 8. Every stock movement is an immutable domain event; current stock levels are a read-model projected from that event stream, never the source of truth themselves.
 
-## About Laravel
+## Why event sourcing here
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+A spreadsheet-driven inventory answers "how much stock do we have?" but not "why?". Storing every `StockAdjusted`, `StockReserved` or `StockTransferred` as an append-only event gives a full audit trail for free, and lets the current state be rebuilt at any time by replaying the log.
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+## Architecture
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+```
+src/
+├── Domain/                framework-agnostic business rules
+│   ├── Entities/            Product (event-sourced aggregate), Warehouse, StockMovement
+│   ├── ValueObjects/        ProductId, WarehouseId, SKU, Quantity, MovementReason, MovementDirection
+│   ├── Events/               ProductCreated, StockAdjusted, StockReserved, StockReservationReleased,
+│   │                        StockTransferred, LowStockAlertRaised
+│   ├── Repositories/         ProductRepositoryInterface, WarehouseRepositoryInterface, EventStoreInterface
+│   ├── Services/             StockService (SKU uniqueness, low-stock policy)
+│   └── Exceptions/           DomainException and its subtypes
+│
+├── Application/            use cases orchestrating the Domain
+│   ├── Commands/             CreateProduct, AdjustStock, ReserveStock, ReleaseStockReservation, TransferStock
+│   ├── Handlers/             one handler per command: load aggregate, call it, save it
+│   ├── Queries/               GetProductInventory, GetStockMovements + reader interfaces + view DTOs
+│   └── Bus/                  CommandBusInterface
+│
+└── Infrastructure/         adapters implementing the Domain/Application ports
+    ├── Persistence/
+    │   ├── Eloquent/          StoredEvent, WarehouseRecord, ProductInventoryRecord,
+    │   │                    WarehouseStockLevelRecord, StockMovementRecord
+    │   ├── EventSerializer.php
+    │   ├── EloquentEventStore.php
+    │   ├── EloquentProductRepository.php
+    │   └── EloquentWarehouseRepository.php
+    ├── Projections/           ProductInventoryProjector, StockMovementProjector
+    ├── Queries/               EloquentProductInventoryReader, EloquentStockMovementReader
+    └── Bus/                   LaravelCommandBus
+```
 
-## Learning Laravel
+`app/` stays Laravel's own territory (service providers, routing, HTTP kernel). `src/` is the hexagon: `Domain` has zero framework dependencies, `Infrastructure` is the only layer allowed to know about Eloquent. `Application` depends on `Domain` and on its own port interfaces only — never directly on an Eloquent model — so `EloquentProductInventoryReader`/`EloquentStockMovementReader` exist specifically to keep that dependency pointed inward on the read side too.
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework.
+### The Product aggregate
 
-If you don't feel like reading, [Laracasts](https://laracasts.com) can help. Laracasts contains over 1500 video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+`Product` is the event-sourced aggregate root. Its public methods (`adjustStock`, `reserve`, `releaseReservation`, `transferTo`) validate business invariants — no negative stock, no over-reserving — and record a domain event instead of mutating state directly. That same event is then applied to update the in-memory projection the aggregate keeps of itself. `reconstituteFromEvents()` rebuilds a `Product` from nothing but its event stream, which is exactly what `EloquentProductRepository::find()` does.
 
-## Laravel Sponsors
+```php
+$product = Product::create($id, new SKU('SKU-001'), 'Wireless Mouse');
+$product->adjustStock($warehouseId, new Quantity(50), MovementDirection::inbound(), MovementReason::purchase());
+$product->reserve($warehouseId, new Quantity(5), referenceId: 'order-123');
 
-We would like to extend our thanks to the following sponsors for funding Laravel development. If you are interested in becoming a sponsor, please visit the Laravel [Patreon page](https://patreon.com/taylorotwell).
+$repository->save($product); // persists events, updates read-model projections
+```
 
-### Premium Partners
+### Commands and the bus
 
-- **[Vehikl](https://vehikl.com/)**
-- **[Tighten Co.](https://tighten.co)**
-- **[Kirschbaum Development Group](https://kirschbaumdevelopment.com)**
-- **[64 Robots](https://64robots.com)**
-- **[Cubet Techno Labs](https://cubettech.com)**
-- **[Cyber-Duck](https://cyber-duck.co.uk)**
-- **[Many](https://www.many.co.uk)**
-- **[Webdock, Fast VPS Hosting](https://www.webdock.io/en)**
-- **[DevSquad](https://devsquad.com)**
-- **[Curotec](https://www.curotec.com/services/technologies/laravel/)**
-- **[OP.GG](https://op.gg)**
-- **[WebReinvent](https://webreinvent.com/?utm_source=laravel&utm_medium=github&utm_campaign=patreon-sponsors)**
-- **[Lendio](https://lendio.com)**
+A controller (or a test) never touches a handler directly — it dispatches a command through `CommandBusInterface`:
 
-## Contributing
+```php
+$productId = $bus->dispatch(new CreateProductCommand('SKU-001', 'Wireless Mouse'));
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+$bus->dispatch(new AdjustStockCommand($productId->value(), $warehouseId, 20, 'inbound', 'purchase'));
+```
 
-## Code of Conduct
+`LaravelCommandBus` resolves the handler by naming convention (`Application\Commands\FooCommand` → `Application\Handlers\FooHandler`) through the container. Each handler's job is strictly orchestration: load the aggregate via `ProductRepositoryInterface`, call the one domain method that expresses the intent, save it back. It never contains a business rule itself.
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+### CQRS
 
-## Security Vulnerabilities
+Writes go through the `Product` aggregate and land in the `events` table. Reads never touch that table directly — `EloquentProductRepository::save()` persists the new events and updates three purpose-built read tables in the same transaction:
 
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
+- `product_inventories` — product master data, used for SKU-uniqueness checks and listings.
+- `warehouse_stock_levels` — current quantity/reserved per product and warehouse.
+- `stock_movements` — a denormalized, queryable ledger for reporting (one row per physical movement; a transfer produces two).
 
-## License
+`GetProductInventoryHandler` and `GetStockMovementsHandler` read that side back out through reader interfaces, never through the write-side repositories.
 
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+This phase keeps write and projection in the same transaction for simplicity and consistency. Moving projection to queued listeners is the natural next step and would not require any change to the Domain layer — only a new `Infrastructure\Listeners` adapter dispatched from the handler.
+
+## Tech stack
+
+- **PHP 8.0**, run through a Podman container built from `php:8.0-cli` (pdo_sqlite, pdo_mysql, bcmath, mbstring) plus the Composer binary — the host only has PHP 8.5 installed, and Laravel 8 targets `^7.3|^8.0`.
+- **Laravel 8** (`laravel/framework` resolves to the `8.x` branch head, pinned to an exact commit in `composer.lock`: every tagged `8.83.x` release is flagged by Composer's built-in security-advisory check, and Laravel 8 is EOL so no new tag will ever supersede it).
+- SQLite for local development and tests, MySQL-ready in production via `DB_CONNECTION`.
+- PHPUnit 9.
+
+## Running the tests
+
+Every command below goes through the same container image so it runs against the real target PHP version, not the host's:
+
+```bash
+podman build -t inventory-php80 -f Dockerfile.php80 .   # see below
+podman run --rm -v "$PWD:/app" -w /app inventory-php80 composer install
+podman run --rm -v "$PWD:/app" -w /app inventory-php80 php artisan key:generate
+podman run --rm -v "$PWD:/app" -w /app inventory-php80 touch database/database.sqlite
+podman run --rm -v "$PWD:/app" -w /app inventory-php80 php artisan migrate --force
+podman run --rm -v "$PWD:/app" -w /app inventory-php80 ./vendor/bin/phpunit
+```
+
+```dockerfile
+# Dockerfile.php80
+FROM php:8.0-cli
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git unzip libsqlite3-dev libzip-dev libonig-dev \
+    && docker-php-ext-install pdo pdo_sqlite pdo_mysql bcmath mbstring \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+WORKDIR /app
+```
+
+Domain and Application tests are plain PHPUnit against in-memory objects (Domain) or the container-bound interfaces (Application), proving the business logic has no framework dependency where it matters:
+
+```bash
+./vendor/bin/phpunit --testsuite=Domain
+./vendor/bin/phpunit --testsuite=Application
+./vendor/bin/phpunit --testsuite=Infrastructure
+```
+
+## Status
+
+**Implemented:** Domain (aggregate, value objects, events, domain services), Application (commands, handlers, command bus, queries, reader ports) and Infrastructure (event store, Eloquent repositories, CQRS projections, query readers) — 69 tests, all green.
+
+**Roadmap:**
+- HTTP/Livewire UI and an API surface with Sanctum, calling into the existing command bus and query handlers.
+- Low-stock alerts as a queued notification triggered by `LowStockAlertRaised`.
+- Move projection from the same-transaction write path to queued listeners.
+- Octane, Horizon and Telescope for performance and observability.
