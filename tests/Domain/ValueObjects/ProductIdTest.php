@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\Domain\ValueObjects;
 
+use Domain\Exceptions\InvalidIdException;
 use Domain\ValueObjects\ProductId;
 use PHPUnit\Framework\TestCase;
 
@@ -26,7 +27,7 @@ final class ProductIdTest extends TestCase
 
     public function test_it_rejects_an_invalid_uuid_string(): void
     {
-        $this->expectException(\InvalidArgumentException::class);
+        $this->expectException(InvalidIdException::class);
 
         ProductId::fromString('not-a-uuid');
     }
