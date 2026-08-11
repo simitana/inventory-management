@@ -76,6 +76,12 @@ Writes go through the `Product` aggregate and land in the `events` table. Reads 
 
 This phase keeps write and projection in the same transaction for simplicity and consistency. Moving projection to queued listeners is the natural next step and would not require any change to the Domain layer — only a new `Infrastructure\Listeners` adapter dispatched from the handler.
 
+### Low-stock alerts
+
+Any command that can lower a product's *available* quantity in a warehouse — `AdjustStockCommand` (outbound), `ReserveStockCommand`, `TransferStockCommand` (source side only) — asks `Domain\Services\StockService::evaluateLowStock()` after saving whether the new level is at or below `config('inventory.low_stock_threshold')`. If it is, the handler publishes the resulting `LowStockAlertRaised` domain event through `Application\Events\DomainEventPublisherInterface`, implemented by `Infrastructure\Events\LaravelDomainEventPublisher` as a thin adapter over Laravel's event dispatcher.
+
+That keeps the Domain and Application layers framework-agnostic: they know only the port, never that Laravel is listening. `App\Listeners\SendLowStockAlertNotification` (`ShouldQueue`) picks the event up on the Laravel side and sends `App\Notifications\LowStockAlertNotification` to `config('inventory.low_stock_alert_recipient')` — set `LOW_STOCK_THRESHOLD` and `LOW_STOCK_ALERT_RECIPIENT` in `.env` to tune it; leaving the recipient empty raises the domain event (and keeps the audit trail) without sending mail.
+
 ## Tech stack
 
 - **PHP 8.0**, run through a Podman container built from `php:8.0-cli` (pdo_sqlite, pdo_mysql, bcmath, mbstring) plus the Composer binary — the host only has PHP 8.5 installed, and Laravel 8 targets `^7.3|^8.0`.
@@ -117,10 +123,9 @@ Domain and Application tests are plain PHPUnit against in-memory objects (Domain
 
 ## Status
 
-**Implemented:** Domain (aggregate, value objects, events, domain services), Application (commands, handlers, command bus, queries, reader ports) and Infrastructure (event store, Eloquent repositories, CQRS projections, query readers) — 69 tests, all green.
+**Implemented:** Domain (aggregate, value objects, events, domain services), Application (commands, handlers, command bus, queries, reader ports, domain event publisher port) and Infrastructure (event store, Eloquent repositories, CQRS projections, query readers, Laravel domain event publisher) — plus a queued low-stock alert notification wired end to end.
 
 **Roadmap:**
 - HTTP/Livewire UI and an API surface with Sanctum, calling into the existing command bus and query handlers.
-- Low-stock alerts as a queued notification triggered by `LowStockAlertRaised`.
 - Move projection from the same-transaction write path to queued listeners.
 - Octane, Horizon and Telescope for performance and observability.

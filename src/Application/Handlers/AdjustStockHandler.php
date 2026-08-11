@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Application\Handlers;
 
 use Application\Commands\AdjustStockCommand;
+use Application\Events\DomainEventPublisherInterface;
+use Application\Handlers\Concerns\RaisesLowStockAlerts;
 use Domain\Exceptions\ProductNotFoundException;
 use Domain\Repositories\ProductRepositoryInterface;
+use Domain\Services\StockService;
 use Domain\ValueObjects\MovementDirection;
 use Domain\ValueObjects\MovementReason;
 use Domain\ValueObjects\ProductId;
@@ -15,8 +18,14 @@ use Domain\ValueObjects\WarehouseId;
 
 final class AdjustStockHandler
 {
-    public function __construct(private ProductRepositoryInterface $products)
-    {
+    use RaisesLowStockAlerts;
+
+    public function __construct(
+        private ProductRepositoryInterface $products,
+        private StockService $stockService,
+        private DomainEventPublisherInterface $events,
+        private int $lowStockThreshold
+    ) {
     }
 
     public function handle(AdjustStockCommand $command): void
@@ -28,8 +37,10 @@ final class AdjustStockHandler
             throw ProductNotFoundException::withId($productId);
         }
 
+        $warehouseId = WarehouseId::fromString($command->warehouseId);
+
         $product->adjustStock(
-            WarehouseId::fromString($command->warehouseId),
+            $warehouseId,
             new Quantity($command->quantity),
             MovementDirection::fromString($command->direction),
             MovementReason::fromString($command->reason),
@@ -37,5 +48,13 @@ final class AdjustStockHandler
         );
 
         $this->products->save($product);
+
+        $this->raiseLowStockAlertIfNeeded(
+            $this->stockService,
+            $this->events,
+            $product,
+            $warehouseId,
+            $this->lowStockThreshold
+        );
     }
 }
